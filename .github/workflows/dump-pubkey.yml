@@ -1,6 +1,6 @@
 name: dump-signing-pubkey
 
-# 一次性诊断: 从 TAURI_SIGNING_PRIVATE_KEY 导出配对公钥(只输出公钥, 不打印私钥)
+# 一次性诊断: 从 TAURI_SIGNING_PRIVATE_KEY 导出配对公钥(只输出公钥/结构字段, 不打印私钥)
 on:
   workflow_dispatch:
 
@@ -11,43 +11,52 @@ jobs:
   dump:
     runs-on: ubuntu-latest
     steps:
-      - name: Derive public key from secret
+      - name: Structure dump + derive pubkey
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
+          printf '%s\n' "$TAURI_SIGNING_PRIVATE_KEY" > /tmp/sk.txt
+          chmod 600 /tmp/sk.txt
+          echo "=== structure (no secret material) ==="
           python3 - <<'PYEOF'
-          import base64, os
-          v = os.environ['TAURI_SIGNING_PRIVATE_KEY']
-          lines = [l.strip() for l in v.strip().splitlines()
-                   if l.strip() and not l.strip().lower().startswith('untrusted')]
-          print('non-comment lines:', len(lines))
-          blob = None
-          for l in lines:
-              try:
-                  b = base64.b64decode(l, validate=True)
-              except Exception:
+          import base64, hashlib
+          raw = open('/tmp/sk.txt').read().strip()
+          lines = raw.splitlines()
+          print('outer lines:', len(lines))
+          for i, l in enumerate(lines):
+              head = l[:40] if l.lower().startswith('untrusted') else ('<b64 len=%d>' % len(l))
+              print(f'  line{i}: {head}')
+          # 逐行 b64decode, 打印解码结果结构
+          for i, l in enumerate(lines):
+              if l.lower().startswith('untrusted'):
                   continue
-              if len(b) >= 80:
-                  blob = b
-                  print('candidate blob len:', len(b), 'algo:', b[:2])
-          if blob is None:
-              print('No minisign blob found; key text head:', v[:60].replace('\n', '|'))
-              raise SystemExit(1)
-          keynum = blob[2:10]
-          print('keynum:', keynum.hex(), '(comment form:', keynum[::-1].hex().upper() + ')')
-          # minisign 私钥 blob: algo[2] keynum[8] cksum[8] pk[32] sk[64] -> pk@18
-          for off in (10, 18):
-              kl = base64.b64encode(blob[:2] + blob[2:10] + blob[off:off + 32]).decode()
-              print(f'pubkey blob@{off}: {kl}')
-          comment = 'untrusted comment: minisign public key: ' + keynum[::-1].hex().upper()
-          pk42 = blob[:2] + blob[2:10] + blob[18:50]
-          keyline = base64.b64encode(pk42).decode()
-          pubfile = comment + '\n' + keyline + '\n'
-          print('--- PUBLIC KEY FILE (pk@18) ---')
-          print(pubfile)
-          print('--- SINGLE-LAYER BASE64 (verify.rs / tauri.conf.json fix value) ---')
-          print(base64.b64encode(pubfile.encode()).decode())
-          print('--- DOUBLE-LAYER (reference only) ---')
-          l1 = base64.b64encode(pubfile.encode()).decode()
-          print(base64.b64encode(l1.encode()).decode())
+              try:
+                  b = base64.b64decode(l.strip(), validate=True)
+              except Exception as e:
+                  print(f'  line{i} decode fail: {e}'); continue
+              head = b[:64].decode('latin1').replace('\n', '\\n') if b[:2] in (b'un', b'UN') else b[:32].hex()
+              print(f'  line{i} decoded len={len(b)} head={head!r}')
+              # 若解码结果是文本(内层), 继续解内层 key line
+              if b[:2] in (b'un', b'UN'):
+                  inner = b.decode('latin1')
+                  for j, il in enumerate(inner.splitlines()):
+                      if il.lower().startswith('untrusted'):
+                          print(f'    inner line{j}: {il[:60]}')
+                      else:
+                          try:
+                              ib = base64.b64decode(il.strip(), validate=True)
+                              print(f'    inner line{j}: blob len={len(ib)} algo={ib[:2]} keynum={ib[2:10].hex()}')
+                              print(f'    inner blob bytes[10:18]={ib[10:18].hex()} bytes[18:20]={ib[18:20].hex()}')
+                              # 结构字段(不打印密钥体): kdf 参数区
+                              print(f'    inner blob total tail len={len(ib)-18}')
+                          except Exception as e:
+                              print(f'    inner line{j}: not b64 ({e})')
           PYEOF
+          echo "=== try rsign -P ==="
+          (cargo install rsign2 --locked 2>&1 | tail -1) || true
+          if [ -x "$HOME/.cargo/bin/rsign" ]; then
+            printf '\n' | "$HOME/.cargo/bin/rsign" -P -s /tmp/sk.txt 2>&1 | head -6
+          else
+            echo "rsign not installed"
+          fi
+          rm -f /tmp/sk.txt
