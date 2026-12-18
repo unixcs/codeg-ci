@@ -1,0 +1,53 @@
+name: dump-signing-pubkey
+
+# 一次性诊断: 从 TAURI_SIGNING_PRIVATE_KEY 导出配对公钥(只输出公钥, 不打印私钥)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Derive public key from secret
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          python3 - <<'PYEOF'
+          import base64, os
+          v = os.environ['TAURI_SIGNING_PRIVATE_KEY']
+          lines = [l.strip() for l in v.strip().splitlines()
+                   if l.strip() and not l.strip().lower().startswith('untrusted')]
+          print('non-comment lines:', len(lines))
+          blob = None
+          for l in lines:
+              try:
+                  b = base64.b64decode(l, validate=True)
+              except Exception:
+                  continue
+              if len(b) >= 80:
+                  blob = b
+                  print('candidate blob len:', len(b), 'algo:', b[:2])
+          if blob is None:
+              print('No minisign blob found; key text head:', v[:60].replace('\n', '|'))
+              raise SystemExit(1)
+          keynum = blob[2:10]
+          print('keynum:', keynum.hex(), '(comment form:', keynum[::-1].hex().upper() + ')')
+          # minisign 私钥 blob: algo[2] keynum[8] cksum[8] pk[32] sk[64] -> pk@18
+          for off in (10, 18):
+              kl = base64.b64encode(blob[:2] + blob[2:10] + blob[off:off + 32]).decode()
+              print(f'pubkey blob@{off}: {kl}')
+          comment = 'untrusted comment: minisign public key: ' + keynum[::-1].hex().upper()
+          pk42 = blob[:2] + blob[2:10] + blob[18:50]
+          keyline = base64.b64encode(pk42).decode()
+          pubfile = comment + '\n' + keyline + '\n'
+          print('--- PUBLIC KEY FILE (pk@18) ---')
+          print(pubfile)
+          print('--- SINGLE-LAYER BASE64 (verify.rs / tauri.conf.json fix value) ---')
+          print(base64.b64encode(pubfile.encode()).decode())
+          print('--- DOUBLE-LAYER (reference only) ---')
+          l1 = base64.b64encode(pubfile.encode()).decode()
+          print(base64.b64encode(l1.encode()).decode())
+          PYEOF
