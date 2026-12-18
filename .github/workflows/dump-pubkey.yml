@@ -1,6 +1,6 @@
 name: dump-signing-pubkey
 
-# 一次性诊断: 解密 rsign 私钥导出配对公钥(只输出公钥, 不打印私钥内容)
+# 一次性诊断: minisign 库解密私钥, 只打印公钥段/keynum/cksum(不打印私钥材料)
 on:
   workflow_dispatch:
 
@@ -11,40 +11,36 @@ jobs:
   dump:
     runs-on: ubuntu-latest
     steps:
-      - name: Decrypt secret key, extract public key
+      - name: Decrypt with minisign crate, print public segments
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           printf '%s\n' "$TAURI_SIGNING_PRIVATE_KEY" > /tmp/sk.txt
           chmod 600 /tmp/sk.txt
-          (cargo install rsign2 --locked 2>&1 | tail -1) || true
-          R="$HOME/.cargo/bin/rsign"
-          echo "=== help ==="
-          "$R" --help 2>&1 | head -24
-          echo "=== decrypt ==="
-          "$R" decrypt --help 2>&1 | head -20
-          "$R" decrypt -s /tmp/sk.txt -o /tmp/plain.sk -W "" 2>&1 | head -3 \
-            || "$R" decrypt -s /tmp/sk.txt -o /tmp/plain.sk --password "" 2>&1 | head -3 \
-            || { printf '\n' | "$R" decrypt -s /tmp/sk.txt -o /tmp/plain.sk 2>&1 | head -3; }
-          if [ -f /tmp/plain.sk ]; then
-            echo "=== extract pubkey (only public material printed) ==="
-            python3 - <<'PYEOF'
-            import base64
-            t = open('/tmp/plain.sk').read().strip()
-            kl = [l for l in t.splitlines() if not l.lower().startswith('untrusted')][0]
-            b = base64.b64decode(kl)
-            print('plain sk blob len:', len(b), 'algo:', b[:2], 'keynum:', b[2:10].hex())
-            pk42 = b[:10] + b[18:50]
-            keyline = base64.b64encode(pk42).decode()
-            comment = 'untrusted comment: minisign public key: ' + b[2:10][::-1].hex().upper()
-            pubfile = comment + '\n' + keyline + '\n'
-            print('--- PUBLIC KEY FILE ---')
-            print(pubfile)
-            print('--- SINGLE-LAYER B64 (verify.rs / tauri.conf.json fix value) ---')
-            print(base64.b64encode(pubfile.encode()).decode())
-            PYEOF
-            rm -f /tmp/plain.sk
-          else
-            echo "DECRYPT FAILED"
-          fi
+          mkdir -p /tmp/mx && cd /tmp/mx
+          cargo init --name mx -q 2>/dev/null || true
+          cargo add minisign -q
+          cargo add base64 -q
+          cat > src/main.rs <<'EOF'
+          use base64::Engine;
+          fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
+          fn main() {
+              let outer = std::fs::read_to_string("/tmp/sk.txt").unwrap();
+              let outer = outer.trim();
+              let inner_bytes = base64::engine::general_purpose::STANDARD
+                  .decode(outer).expect("outer b64 decode");
+              let inner = String::from_utf8(inner_bytes).expect("inner utf8");
+              let sk_box = minisign::SecretKeyBox::from_string(&inner).expect("parse box");
+              let sk = sk_box
+                  .into_secret_key(Some("".to_string()))
+                  .expect("decrypt with empty password");
+              let bytes = sk.to_bytes();
+              println!("LEN: {}", bytes.len());
+              println!("KEYNUM: {}", hex(sk.keynum()));
+              if bytes.len() >= 18 { println!("SEG0_18: {}", hex(&bytes[..18])); }
+              if bytes.len() >= 50 { println!("SEG18_50: {}", hex(&bytes[18..50])); }
+              if bytes.len() >= 96 { println!("SEG96_114: {}", hex(&bytes[96..114])); }
+          }
+          EOF
+          cargo run --release -q 2>&1 | grep -E "^(LEN|KEYNUM|SEG)" || cargo run --release 2>&1 | tail -15
           rm -f /tmp/sk.txt
